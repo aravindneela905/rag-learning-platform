@@ -15,6 +15,14 @@ class DocumentUploadRead(BaseModel):
     created_at: datetime
 
 
+class CourseDocumentRead(BaseModel):
+    id: str
+    course_id: str
+    original_name: str
+    status: str
+    created_at: datetime
+
+
 class ExtractedPageRead(BaseModel):
     page_number: int
     text: str

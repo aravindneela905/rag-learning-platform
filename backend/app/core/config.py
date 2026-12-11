@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     jwt_secret_key: str = Field(default_factory=lambda: token_urlsafe(32))
     access_token_expire_minutes: int = Field(default=30, gt=0, le=1440)
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen3:1.7b"
+    ollama_timeout_seconds: float = Field(default=300.0, gt=0, le=600)
 
     model_config = SettingsConfigDict(
         env_prefix="RAG_",

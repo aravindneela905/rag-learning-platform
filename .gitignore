@@ -28,3 +28,14 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Python virtual environments
+.venv/
+.venv312/
+__pycache__/
+*.py[cod]
+
+
+# Pytest temporary directories
+.pytest*/
+**/.pytest*/

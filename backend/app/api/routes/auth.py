@@ -27,7 +27,12 @@ def register(payload: UserRegister, db: DatabaseSession) -> User:
     if existing_user is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An account with this email already exists")
 
-    user = User(email=email, password_hash=hash_password(payload.password), role="student")
+    user = User(
+        full_name=payload.full_name,
+        email=email,
+        password_hash=hash_password(payload.password),
+        role="student",
+    )
     db.add(user)
     try:
         db.commit()
