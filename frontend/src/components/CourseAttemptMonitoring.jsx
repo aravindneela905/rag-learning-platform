@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { getCourseAnalytics, removeStudentFromCourse } from '../services/courses.js';
 import { listCourseQuizzes } from '../services/quizzes.js';
+import StudentAvatar from './StudentAvatar.jsx';
 
 function messageFor(error) {
   if (error.status === 401) return 'Your session has expired. Please sign in again.';
@@ -131,8 +132,10 @@ export default function CourseAttemptMonitoring({ course, onLogout }) {
           <div className="student-analytics-list">
             {analytics.students.map((student) => (
               <article className="student-analytics-row" key={student.student_id}>
-                <strong>{student.full_name || student.email}</strong>
-                <span>{student.email}</span>
+                <div className="student-row-identity">
+                  <StudentAvatar userId={student.student_id} name={student.full_name} email={student.email} size={40} />
+                  <div><strong>{student.full_name || student.email}</strong><span>{student.email}</span></div>
+                </div>
                 <span className="course-status">Enrolled</span>
                 <time dateTime={student.enrolled_at}>Enrolled {new Date(student.enrolled_at).toLocaleDateString()}</time>
                 <button
@@ -167,8 +170,10 @@ export default function CourseAttemptMonitoring({ course, onLogout }) {
           <div className="student-analytics-list">
             {analytics.students.filter((student) => student.submitted_attempts > 0).map((student) => (
               <article className="student-analytics-row student-attempt-summary" key={student.student_id}>
-                <strong>{student.full_name || student.email}</strong>
-                <span>{student.email}</span>
+                <div className="student-row-identity">
+                  <StudentAvatar userId={student.student_id} name={student.full_name} email={student.email} size={40} />
+                  <div><strong>{student.full_name || student.email}</strong><span>{student.email}</span></div>
+                </div>
                 <span>{student.submitted_attempts} submitted {student.submitted_attempts === 1 ? 'attempt' : 'attempts'}</span>
                 <span>Latest score: {student.latest_score == null ? '—' : `${student.latest_score}%`}</span>
                 <time dateTime={student.most_recent_submission}>{student.most_recent_submission
@@ -221,9 +226,14 @@ export default function CourseAttemptMonitoring({ course, onLogout }) {
               <div className="course-attempt-list">
                 {analytics.attempts.map((attempt, index) => (
                   <article className="course-attempt-row" key={`${attempt.student_id}-${attempt.quiz_id}-${attempt.submitted_at}-${index}`}>
-                    <div>
-                      <strong>{attempt.student_full_name || attempt.student_email}</strong>
-                      <span>{attempt.student_email}</span>
+                    <div className="course-attempt-person">
+                      <StudentAvatar userId={attempt.student_id} name={attempt.student_full_name} email={attempt.student_email} size={40} />
+                      <div className="course-attempt-person-details">
+                        <strong>{attempt.student_full_name || attempt.student_email}</strong>
+                        <span>{attempt.student_email}</span>
+                      </div>
+                    </div>
+                    <div className="course-attempt-info">
                       <span>{attempt.quiz_title} | {attempt.course_title}</span>
                       <time dateTime={attempt.submitted_at}>{new Date(attempt.submitted_at).toLocaleString()}</time>
                     </div>

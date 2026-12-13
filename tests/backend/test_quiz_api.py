@@ -646,6 +646,53 @@ def test_students_only_list_published_quizzes_and_never_receive_keys_before_atte
     ).status_code == 403
 
 
+def test_archived_course_preserves_published_quiz_attempts_and_teacher_review(
+    client, db_factory, actors, tokens, retrieval_test_double, quiz_generation_test_double
+):
+    _add_ready_course_chunk(db_factory, actors, retrieval_test_double)
+    quiz = _generate_quiz(client, actors["course"], tokens["teacher"], title="Archived quiz").json()
+    assert client.post(
+        f"/api/v1/quizzes/{quiz['id']}/publish", headers=_headers(tokens["teacher"])
+    ).status_code == 200
+    assert client.post(
+        f"/api/v1/courses/{actors['course']}/archive", headers=_headers(tokens["teacher"])
+    ).status_code == 200
+
+    enrolled_headers = _headers(tokens["enrolled_student"])
+    listed = client.get(f"/api/v1/courses/{actors['course']}/quizzes", headers=enrolled_headers)
+    readable = client.get(f"/api/v1/quizzes/{quiz['id']}", headers=enrolled_headers)
+    submitted = _submit_all_answers(client, quiz, tokens["enrolled_student"])
+    history = client.get(
+        f"/api/v1/quiz-attempts?course_id={actors['course']}", headers=enrolled_headers
+    )
+    teacher_list = client.get(
+        f"/api/v1/courses/{actors['course']}/quizzes", headers=_headers(tokens["teacher"])
+    )
+    assert listed.status_code == readable.status_code == 200
+    assert submitted.status_code == 201
+    assert history.status_code == 200
+    assert [entry["quiz_id"] for entry in history.json()] == [quiz["id"]]
+    assert [item["id"] for item in teacher_list.json()] == [quiz["id"]]
+
+    removed = client.delete(
+        f"/api/v1/courses/{actors['course']}/enrollments/{actors['enrolled_student']}",
+        headers=_headers(tokens["teacher"]),
+    )
+    assert removed.status_code == 204
+    assert client.post(
+        f"/api/v1/courses/{actors['course']}/restore", headers=_headers(tokens["teacher"])
+    ).status_code == 200
+    assert client.get(
+        f"/api/v1/quizzes/{quiz['id']}", headers=enrolled_headers
+    ).status_code == 403
+    assert client.get(
+        f"/api/v1/quiz-attempts?course_id={actors['course']}", headers=enrolled_headers
+    ).status_code == 403
+    with db_factory() as db:
+        assert db.query(Quiz).filter_by(id=quiz["id"], status="published").one()
+        assert db.query(QuizAttempt).filter_by(quiz_id=quiz["id"]).count() == 1
+
+
 def test_removed_student_cannot_access_quizzes_or_submit_attempts(
     client, db_factory, actors, tokens, retrieval_test_double
 ):

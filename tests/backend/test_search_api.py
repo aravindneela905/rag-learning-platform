@@ -87,6 +87,64 @@ def test_enrolled_student_searches_only_verified_course_and_gets_sqlite_text(
     assert "text" not in body["results"][0]["metadata"]
 
 
+def test_archived_course_keeps_rag_access_for_active_students_only(
+    client, db_factory, actors, tokens, retrieval_test_double
+):
+    with db_factory() as db:
+        document = Document(
+            course_id=actors["course"], uploaded_by=actors["teacher"],
+            original_name="archived-lesson.pdf", stored_path="unused.pdf",
+            sha256=hashlib.sha256(b"archived lesson").hexdigest(), status="ready",
+        )
+        db.add(document)
+        db.flush()
+        chunk = Chunk(
+            document_id=document.id, chunk_index=0, page_start=1, page_end=1,
+            text="The archived course remains available to current students.",
+            vector_id="archived-course-vector",
+        )
+        db.add(chunk)
+        db.commit()
+
+    retrieval_test_double[1].records["archived-course-vector"] = {
+        "course_id": actors["course"], "document_id": document.id,
+        "chunk_index": 0, "page_start": 1, "page_end": 1,
+    }
+    archive = client.post(
+        f"/api/v1/courses/{actors['course']}/archive", headers={"Authorization": f"Bearer {tokens['teacher']}"}
+    )
+    assert archive.status_code == 200
+
+    active_search = client.post(
+        f"/api/v1/courses/{actors['course']}/search",
+        headers={"Authorization": f"Bearer {tokens['enrolled_student']}"},
+        json={"query": "archived lesson"},
+    )
+    outside_search = client.post(
+        f"/api/v1/courses/{actors['course']}/search",
+        headers={"Authorization": f"Bearer {tokens['student']}"},
+        json={"query": "archived lesson"},
+    )
+    assert active_search.status_code == 200
+    assert active_search.json()["results"][0]["text"] == chunk.text
+    assert outside_search.status_code == 403
+
+    removed = client.delete(
+        f"/api/v1/courses/{actors['course']}/enrollments/{actors['enrolled_student']}",
+        headers={"Authorization": f"Bearer {tokens['teacher']}"},
+    )
+    assert removed.status_code == 204
+    assert client.post(
+        f"/api/v1/courses/{actors['course']}/restore", headers={"Authorization": f"Bearer {tokens['teacher']}"}
+    ).status_code == 200
+    removed_search = client.post(
+        f"/api/v1/courses/{actors['course']}/search",
+        headers={"Authorization": f"Bearer {tokens['enrolled_student']}"},
+        json={"query": "archived lesson"},
+    )
+    assert removed_search.status_code == 403
+
+
 def test_non_enrolled_student_cannot_search_or_call_vector_store(
     client, actors, tokens, retrieval_test_double
 ):

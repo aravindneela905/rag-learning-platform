@@ -228,6 +228,19 @@ class VectorStoreService:
         finally:
             connection.close()
 
+    def count_course_chunks(self, course_id: str) -> int:
+        """Return the number of indexed vectors belonging to one course."""
+        clean_course_id = self._validate_id(course_id, 0, field_name="course_id")
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT COUNT(*) AS vector_count FROM vectors WHERE collection_name = ? AND course_id = ?",
+                (self.collection_name, clean_course_id),
+            ).fetchone()
+            return int(row["vector_count"])
+        finally:
+            connection.close()
+
     def reconcile_ids(self, canonical_ids: Iterable[str]) -> int:
         """Remove index rows absent from a complete canonical ID stream.
 

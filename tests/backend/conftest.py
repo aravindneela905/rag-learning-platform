@@ -111,6 +111,9 @@ class FakeApiVectorStore:
             self.records.pop(vector_id, None)
         return len(ids)
 
+    def count_course_chunks(self, course_id):
+        return sum(metadata.get("course_id") == course_id for metadata in self.records.values())
+
     def search(self, query_embedding, *, course_id, document_ids=None, n_results=5):
         self.search_calls.append((list(query_embedding), course_id, document_ids, n_results))
         matches = [

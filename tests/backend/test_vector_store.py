@@ -57,6 +57,23 @@ def test_upsert_is_idempotent_and_delete_missing_ids_is_safe(tmp_path):
     assert service.search([0.0, 1.0], course_id="course-1") == []
 
 
+def test_counts_vectors_for_exact_course_only(tmp_path):
+    service = VectorStoreService(tmp_path / "index")
+    service.add_chunks(
+        ["course-one-a", "course-one-b", "course-two"],
+        [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+        [
+            sample_metadata(course_id="course-1"),
+            sample_metadata(course_id="course-1", chunk_index=1),
+            sample_metadata(course_id="course-2"),
+        ],
+    )
+
+    assert service.count_course_chunks("course-1") == 2
+    assert service.count_course_chunks("course-2") == 1
+    assert service.count_course_chunks("course-empty") == 0
+
+
 def test_empty_batch_is_a_safe_no_op(tmp_path):
     service = VectorStoreService(tmp_path / "index")
     assert service.add_chunks([], [], []) == 0

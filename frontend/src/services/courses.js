@@ -62,6 +62,26 @@ export function createCourse({ title, description }) {
   });
 }
 
+export function updateCourse(courseId, { title, description }) {
+  return request(`${COURSES_API}/${encodeURIComponent(courseId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title, description }),
+  });
+}
+
+export function archiveCourse(courseId) {
+  return request(`${COURSES_API}/${encodeURIComponent(courseId)}/archive`, { method: 'POST' });
+}
+
+export function restoreCourse(courseId) {
+  return request(`${COURSES_API}/${encodeURIComponent(courseId)}/restore`, { method: 'POST' });
+}
+
+export function deleteCourse(courseId) {
+  return request(`${COURSES_API}/${encodeURIComponent(courseId)}`, { method: 'DELETE' });
+}
+
 export function enrollInCourse(courseId) {
   return request(`${COURSES_API}/${encodeURIComponent(courseId)}/enroll`, { method: 'POST' });
 }

@@ -7,7 +7,21 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.entities import AttemptAnswer, Course, Enrollment, Question, Quiz, QuizAttempt, User, new_id
+from app.models.entities import (
+    AttemptAnswer,
+    ChatMessage,
+    ChatSession,
+    Chunk,
+    Course,
+    Document,
+    Enrollment,
+    Question,
+    Quiz,
+    QuizAttempt,
+    User,
+    new_id,
+    utc_now,
+)
 
 
 def _headers(token):
@@ -39,6 +53,295 @@ def test_client_cannot_supply_course_owner(client, tokens):
     assert response.status_code == 422
 
 
+def test_owner_can_patch_course_and_omitted_fields_remain_unchanged(
+    client, db_factory, tokens, actors
+):
+    with db_factory() as db:
+        course = db.get(Course, actors["course"])
+        original_id = course.id
+        original_teacher_id = course.teacher_id
+        original_created_at = course.created_at
+        original_description = course.description = "Existing description"
+        db.commit()
+
+    response = client.patch(
+        f"/api/v1/courses/{actors['course']}",
+        headers=_headers(tokens["teacher"]),
+        json={"title": "  Updated title  "},
+    )
+    assert response.status_code == 200
+    assert response.json()["title"] == "Updated title"
+    assert response.json()["description"] == original_description
+    assert response.json()["id"] == original_id
+    with db_factory() as db:
+        updated = db.get(Course, actors["course"])
+        assert updated.teacher_id == original_teacher_id
+        assert updated.created_at == original_created_at
+
+
+def test_owner_can_patch_description_and_explicit_null_clears_it(client, tokens, actors):
+    response = client.patch(
+        f"/api/v1/courses/{actors['course']}",
+        headers=_headers(tokens["teacher"]),
+        json={"description": "  New description  "},
+    )
+    assert response.status_code == 200
+    assert response.json()["description"] == "New description"
+
+    response = client.patch(
+        f"/api/v1/courses/{actors['course']}",
+        headers=_headers(tokens["teacher"]),
+        json={"description": None},
+    )
+    assert response.status_code == 200
+    assert response.json()["description"] is None
+
+
+@pytest.mark.parametrize("body", [{}, {"title": None}, {"title": "  "}, {"other": "value"}])
+def test_course_patch_rejects_invalid_or_empty_updates(client, tokens, actors, body):
+    response = client.patch(
+        f"/api/v1/courses/{actors['course']}",
+        headers=_headers(tokens["teacher"]),
+        json=body,
+    )
+    assert response.status_code == 422
+
+
+def test_owner_can_archive_and_restore_without_changing_student_history_or_analytics(
+    client, db_factory, tokens, actors
+):
+    submitted_at = datetime.now(UTC)
+    with db_factory() as db:
+        quiz = Quiz(
+            id=new_id(), course_id=actors["course"], created_by=actors["teacher"],
+            title="History quiz", status="published",
+        )
+        question = Question(
+            id=new_id(), quiz_id=quiz.id, position=1, question_text="Question?",
+            question_type="multiple_choice", options=[{"id": "A", "text": "Answer"}],
+            correct_answer="A",
+        )
+        attempt = QuizAttempt(
+            id=new_id(), quiz_id=quiz.id, student_id=actors["enrolled_student"],
+            started_at=submitted_at, submitted_at=submitted_at, score=1,
+        )
+        answer = AttemptAnswer(
+            id=new_id(), attempt_id=attempt.id, question_id=question.id,
+            answer="A", is_correct=True, points_awarded=1,
+        )
+        db.add_all([quiz, question, attempt, answer])
+        db.commit()
+
+    analytics_before = client.get(
+        f"/api/v1/courses/{actors['course']}/analytics", headers=_headers(tokens["teacher"])
+    )
+    assert analytics_before.status_code == 200
+    before_data = analytics_before.json()
+    with db_factory() as db:
+        enrollment_before = db.scalar(
+            select(Enrollment).where(
+                Enrollment.course_id == actors["course"],
+                Enrollment.student_id == actors["enrolled_student"],
+            )
+        )
+        enrollment_snapshot = (enrollment_before.id, enrollment_before.removed_at)
+        counts_before = {
+            "quizzes": db.scalar(select(func.count()).select_from(Quiz).where(Quiz.course_id == actors["course"])),
+            "attempts": db.scalar(
+                select(func.count()).select_from(QuizAttempt).where(QuizAttempt.quiz_id == quiz.id)
+            ),
+            "answers": db.scalar(
+                select(func.count()).select_from(AttemptAnswer).where(AttemptAnswer.attempt_id == attempt.id)
+            ),
+        }
+
+    archived = client.post(
+        f"/api/v1/courses/{actors['course']}/archive", headers=_headers(tokens["teacher"])
+    )
+    assert archived.status_code == 200
+    assert archived.json()["archived_at"] is not None
+    analytics_after = client.get(
+        f"/api/v1/courses/{actors['course']}/analytics", headers=_headers(tokens["teacher"])
+    )
+    assert analytics_after.status_code == 200
+    assert analytics_after.json() == before_data
+
+    with db_factory() as db:
+        enrollment_after = db.scalar(
+            select(Enrollment).where(
+                Enrollment.course_id == actors["course"],
+                Enrollment.student_id == actors["enrolled_student"],
+            )
+        )
+        assert (enrollment_after.id, enrollment_after.removed_at) == enrollment_snapshot
+        assert db.scalar(select(func.count()).select_from(Quiz).where(Quiz.course_id == actors["course"])) == counts_before["quizzes"]
+        assert db.scalar(select(func.count()).select_from(QuizAttempt).where(QuizAttempt.quiz_id == quiz.id)) == counts_before["attempts"]
+        assert db.scalar(select(func.count()).select_from(AttemptAnswer).where(AttemptAnswer.attempt_id == attempt.id)) == counts_before["answers"]
+
+    restored = client.post(
+        f"/api/v1/courses/{actors['course']}/restore", headers=_headers(tokens["teacher"])
+    )
+    assert restored.status_code == 200
+    assert restored.json()["archived_at"] is None
+
+
+def test_repeated_archive_and_restore_return_conflict(client, tokens, actors):
+    path = f"/api/v1/courses/{actors['course']}"
+    assert client.post(f"{path}/archive", headers=_headers(tokens["teacher"])).status_code == 200
+    assert client.post(f"{path}/archive", headers=_headers(tokens["teacher"])).status_code == 409
+    assert client.post(f"{path}/restore", headers=_headers(tokens["teacher"])).status_code == 200
+    assert client.post(f"{path}/restore", headers=_headers(tokens["teacher"])).status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "body"),
+    [
+        ("PATCH", "", {"title": "Forbidden"}),
+        ("POST", "/archive", None),
+        ("POST", "/restore", None),
+        ("DELETE", "", None),
+    ],
+)
+@pytest.mark.parametrize(
+    ("actor", "expected"), [("student", 403), ("other_teacher", 403), (None, 401)]
+)
+def test_course_lifecycle_operations_enforce_role_and_ownership(
+    client, actors, tokens, method, suffix, body, actor, expected
+):
+    headers = _headers(tokens[actor]) if actor is not None else {}
+    response = client.request(
+        method,
+        f"/api/v1/courses/{actors['course']}{suffix}",
+        headers=headers,
+        json=body,
+    )
+    assert response.status_code == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "body"),
+    [
+        ("PATCH", "", {"title": "Missing"}),
+        ("POST", "/archive", None),
+        ("POST", "/restore", None),
+        ("DELETE", "", None),
+    ],
+)
+def test_course_lifecycle_operations_return_404_for_missing_course(
+    client, tokens, method, suffix, body
+):
+    response = client.request(
+        method,
+        f"/api/v1/courses/missing-course{suffix}",
+        headers=_headers(tokens["teacher"]),
+        json=body,
+    )
+    assert response.status_code == 404
+
+
+def test_permanent_delete_succeeds_for_genuinely_empty_course(client, db_factory, tokens, actors):
+    with db_factory() as db:
+        course = Course(id=new_id(), title="Empty course", teacher_id=actors["teacher"])
+        db.add(course)
+        db.commit()
+        course_id = course.id
+
+    response = client.delete(
+        f"/api/v1/courses/{course_id}", headers=_headers(tokens["teacher"])
+    )
+    assert response.status_code == 204
+    with db_factory() as db:
+        assert db.get(Course, course_id) is None
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["active-enrollment", "soft-removed-enrollment"])
+def test_permanent_delete_rejects_all_enrollment_rows(client, db_factory, tokens, actors, removed):
+    if removed:
+        with db_factory() as db:
+            enrollment = db.scalar(
+                select(Enrollment).where(
+                    Enrollment.course_id == actors["course"],
+                    Enrollment.student_id == actors["enrolled_student"],
+                )
+            )
+            enrollment.removed_at = utc_now()
+            db.commit()
+
+    response = client.delete(
+        f"/api/v1/courses/{actors['course']}", headers=_headers(tokens["teacher"])
+    )
+    assert response.status_code == 409
+    assert "Archive" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("history_type", [
+    "document", "chunk", "quiz", "question", "attempt", "answer",
+    "chat_session", "chat_message", "vector",
+])
+def test_permanent_delete_rejects_course_learning_history(
+    client, db_factory, tokens, actors, ingestion_test_double, history_type
+):
+    with db_factory() as db:
+        course = Course(id=new_id(), title=f"Course with {history_type}", teacher_id=actors["teacher"])
+        db.add(course)
+        db.flush()
+        course_id = course.id
+        if history_type in {"document", "chunk"}:
+            document = Document(
+                id=new_id(), course_id=course_id, uploaded_by=actors["teacher"],
+                original_name="lesson.pdf", stored_path="unused.pdf", sha256="0" * 64,
+                status="ready",
+            )
+            db.add(document)
+            db.flush()
+            if history_type == "chunk":
+                db.add(Chunk(
+                    id=new_id(), document_id=document.id, chunk_index=0,
+                    text="Course text", vector_id="chunk-vector",
+                ))
+        if history_type in {"quiz", "question", "attempt", "answer"}:
+            quiz = Quiz(
+                id=new_id(), course_id=course_id, created_by=actors["teacher"],
+                title="History quiz", status="draft",
+            )
+            db.add(quiz)
+            db.flush()
+            if history_type in {"question", "attempt", "answer"}:
+                question = Question(
+                    id=new_id(), quiz_id=quiz.id, position=1, question_text="Question?",
+                    question_type="short_answer",
+                )
+                db.add(question)
+                db.flush()
+            if history_type in {"attempt", "answer"}:
+                attempt = QuizAttempt(id=new_id(), quiz_id=quiz.id, student_id=actors["enrolled_student"])
+                db.add(attempt)
+                db.flush()
+                if history_type == "answer":
+                    db.add(AttemptAnswer(id=new_id(), attempt_id=attempt.id, question_id=question.id))
+        if history_type in {"chat_session", "chat_message"}:
+            session = ChatSession(id=new_id(), student_id=actors["enrolled_student"], course_id=course_id)
+            db.add(session)
+            db.flush()
+            if history_type == "chat_message":
+                db.add(ChatMessage(id=new_id(), session_id=session.id, role="user", content="Help"))
+        db.commit()
+
+    if history_type == "vector":
+        ingestion_test_double[1].records["orphan-vector"] = {
+            "course_id": course_id, "document_id": "missing-document",
+            "chunk_index": 0, "page_start": 1, "page_end": 1,
+        }
+
+    response = client.delete(
+        f"/api/v1/courses/{course_id}", headers=_headers(tokens["teacher"])
+    )
+    assert response.status_code == 409
+    assert "Archive" in response.json()["detail"]
+    with db_factory() as db:
+        assert db.get(Course, course_id) is not None
+
+
 def test_course_creation_validates_title_and_description(client, tokens):
     empty_title = client.post(
         "/api/v1/courses", headers=_headers(tokens["teacher"]), json={"title": "  "}
@@ -67,6 +370,21 @@ def test_teacher_lists_only_their_courses(client, tokens, actors):
     response = client.get("/api/v1/courses/mine", headers=_headers(tokens["teacher"]))
     assert response.status_code == 200
     assert [course["id"] for course in response.json()] == [actors["course"]]
+    assert response.json()[0]["archived_at"] is None
+
+
+def test_teacher_course_list_reports_archived_state_and_restored_state(client, tokens, actors):
+    course_url = f"/api/v1/courses/{actors['course']}"
+    assert client.post(f"{course_url}/archive", headers=_headers(tokens["teacher"])).status_code == 200
+
+    archived_list = client.get("/api/v1/courses/mine", headers=_headers(tokens["teacher"]))
+    archived_course = next(item for item in archived_list.json() if item["id"] == actors["course"])
+    assert archived_course["archived_at"] is not None
+
+    assert client.post(f"{course_url}/restore", headers=_headers(tokens["teacher"])).status_code == 200
+    restored_list = client.get("/api/v1/courses/mine", headers=_headers(tokens["teacher"]))
+    restored_course = next(item for item in restored_list.json() if item["id"] == actors["course"])
+    assert restored_course["archived_at"] is None
 
 
 def test_teacher_can_read_owned_course_analytics_with_attempt_aggregates(
@@ -377,6 +695,92 @@ def test_student_sees_catalog_and_own_enrollment_status(client, tokens, actors):
     assert courses[actors["course"]]["is_enrolled"] is True
     assert courses[actors["other_course"]]["is_enrolled"] is False
     assert all("email" not in course and "teacher_id" not in course for course in courses.values())
+
+
+def test_archived_course_is_hidden_from_catalog_but_remains_for_active_students(
+    client, tokens, actors
+):
+    path = f"/api/v1/courses/{actors['course']}"
+    assert client.post(f"{path}/archive", headers=_headers(tokens["teacher"])).status_code == 200
+
+    discovery = client.get("/api/v1/courses/available", headers=_headers(tokens["student"]))
+    active_student_courses = client.get(
+        "/api/v1/courses/available", headers=_headers(tokens["enrolled_student"])
+    )
+    assert discovery.status_code == active_student_courses.status_code == 200
+    assert actors["course"] not in {item["id"] for item in discovery.json()}
+    retained = {item["id"]: item for item in active_student_courses.json()}
+    assert retained[actors["course"]]["is_enrolled"] is True
+
+
+def test_archived_course_blocks_new_and_removed_student_enrollment_without_changing_history(
+    client, db_factory, tokens, actors
+):
+    enrollment_path = (
+        f"/api/v1/courses/{actors['course']}/enrollments/{actors['enrolled_student']}"
+    )
+    removed = client.delete(enrollment_path, headers=_headers(tokens["teacher"]))
+    assert removed.status_code == 204
+    assert client.post(
+        f"/api/v1/courses/{actors['course']}/archive", headers=_headers(tokens["teacher"])
+    ).status_code == 200
+
+    stale_enrollment = client.post(
+        f"/api/v1/courses/{actors['course']}/enroll",
+        headers=_headers(tokens["enrolled_student"]),
+    )
+    assert stale_enrollment.status_code == 409
+    assert "archived" in stale_enrollment.json()["detail"].lower()
+    with db_factory() as db:
+        enrollment = db.scalar(
+            select(Enrollment).where(
+                Enrollment.course_id == actors["course"],
+                Enrollment.student_id == actors["enrolled_student"],
+            )
+        )
+        assert enrollment is not None
+        assert enrollment.removed_at is not None
+
+
+def test_restore_returns_course_to_discovery_and_enables_enrollment(
+    client, tokens, actors, db_factory
+):
+    path = f"/api/v1/courses/{actors['course']}"
+    assert client.post(f"{path}/archive", headers=_headers(tokens["teacher"])).status_code == 200
+    assert client.post(f"{path}/restore", headers=_headers(tokens["teacher"])).status_code == 200
+
+    discovery = client.get("/api/v1/courses/available", headers=_headers(tokens["student"]))
+    assert actors["course"] in {item["id"] for item in discovery.json()}
+    enrolled = client.post(f"{path}/enroll", headers=_headers(tokens["student"]))
+    assert enrolled.status_code == 201
+    with db_factory() as db:
+        assert db.scalar(
+            select(Enrollment.id).where(
+                Enrollment.course_id == actors["course"],
+                Enrollment.student_id == actors["student"],
+                Enrollment.removed_at.is_(None),
+            )
+        ) is not None
+
+
+def test_teachers_keep_owned_archived_course_management_and_analytics_access(
+    client, tokens, actors
+):
+    assert client.post(
+        f"/api/v1/courses/{actors['course']}/archive", headers=_headers(tokens["teacher"])
+    ).status_code == 200
+
+    mine = client.get("/api/v1/courses/mine", headers=_headers(tokens["teacher"]))
+    analytics = client.get(
+        f"/api/v1/courses/{actors['course']}/analytics", headers=_headers(tokens["teacher"])
+    )
+    other_teacher_analytics = client.get(
+        f"/api/v1/courses/{actors['course']}/analytics",
+        headers=_headers(tokens["other_teacher"]),
+    )
+    assert actors["course"] in {item["id"] for item in mine.json()}
+    assert analytics.status_code == 200
+    assert other_teacher_analytics.status_code == 403
 
 
 def test_teacher_cannot_browse_student_course_catalog(client, tokens):

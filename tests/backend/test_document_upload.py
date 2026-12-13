@@ -341,6 +341,51 @@ def test_enrolled_student_can_retrieve_document_text(client, actors, tokens):
     assert "Student can read this" in response.json()["pages"][0]["text"]
 
 
+def test_archived_course_keeps_document_access_only_for_active_enrollments(
+    client, db_factory, actors, tokens
+):
+    uploaded = upload(client, actors["course"], tokens["teacher"], make_text_pdf("Archived course text"))
+    archived = client.post(
+        f"/api/v1/courses/{actors['course']}/archive",
+        headers={"Authorization": f"Bearer {tokens['teacher']}"},
+    )
+    assert archived.status_code == 200
+
+    document_url = f"/api/v1/documents/{uploaded.json()['id']}/text"
+    active_student_read = client.get(
+        document_url, headers={"Authorization": f"Bearer {tokens['enrolled_student']}"}
+    )
+    other_student_read = client.get(
+        document_url, headers={"Authorization": f"Bearer {tokens['student']}"}
+    )
+    assert active_student_read.status_code == 200
+    assert other_student_read.status_code == 403
+
+    removed = client.delete(
+        f"/api/v1/courses/{actors['course']}/enrollments/{actors['enrolled_student']}",
+        headers={"Authorization": f"Bearer {tokens['teacher']}"},
+    )
+    assert removed.status_code == 204
+    assert client.get(
+        document_url, headers={"Authorization": f"Bearer {tokens['enrolled_student']}"}
+    ).status_code == 403
+    assert client.post(
+        f"/api/v1/courses/{actors['course']}/restore",
+        headers={"Authorization": f"Bearer {tokens['teacher']}"},
+    ).status_code == 200
+    assert client.get(
+        document_url, headers={"Authorization": f"Bearer {tokens['enrolled_student']}"}
+    ).status_code == 403
+    with db_factory() as db:
+        enrollment = db.scalar(
+            select(Enrollment).where(
+                Enrollment.course_id == actors["course"],
+                Enrollment.student_id == actors["enrolled_student"],
+            )
+        )
+        assert enrollment.removed_at is not None
+
+
 def test_non_enrolled_student_cannot_retrieve_document_text(client, actors, tokens):
     uploaded = upload(client, actors["course"], tokens["teacher"], make_text_pdf("Private course text"))
     response = client.get(

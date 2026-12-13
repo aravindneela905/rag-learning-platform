@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { deleteCourseDocument, listCourseDocuments, uploadCourseDocument } from '../services/documents.js';
 import QuizManagement from './QuizManagement.jsx';
 import CourseAttemptMonitoring from './CourseAttemptMonitoring.jsx';
+import CourseArtwork from './CourseArtwork.jsx';
 
 function requestMessage(error) {
   if (error.status === 401) return 'Your session has expired. Please sign in again.';
@@ -101,9 +102,14 @@ export default function CourseWorkspace({ course, onBack, onLogout }) {
     <>
       <div className="dashboard-intro">
         <button className="assistant-back-button" type="button" onClick={onBack}>Back to courses</button>
-        <span className="eyebrow">COURSE WORKSPACE</span>
-        <h2>{course.title}</h2>
-        <p>{course.description || 'Manage the learning materials for this course.'}</p>
+        <div className="course-workspace-heading">
+          <div>
+            <span className="eyebrow">COURSE WORKSPACE</span>
+            <h2>{course.title}</h2>
+            <p>{course.description || 'Manage the learning materials for this course.'}</p>
+          </div>
+          <CourseArtwork course={course} className="course-workspace-artwork" />
+        </div>
       </div>
 
       <div className="teacher-dashboard-grid">

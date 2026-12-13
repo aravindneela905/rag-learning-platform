@@ -2,22 +2,40 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import and_, func, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.api.routes.documents import get_ingestion_service
 from app.database.session import get_db
-from app.models.entities import AttemptAnswer, Course, Enrollment, Question, Quiz, QuizAttempt, User, utc_now
+from app.models.entities import (
+    AttemptAnswer,
+    ChatMessage,
+    ChatSession,
+    Chunk,
+    Course,
+    Document,
+    Enrollment,
+    Question,
+    Quiz,
+    QuizAttempt,
+    User,
+    utc_now,
+)
 from app.schemas.courses import (
     AvailableCourseRead,
     CourseAnalyticsRead,
     CourseCreateRequest,
+    CourseLifecycleRead,
     CourseQuizAttemptRead,
     CourseRead,
     CourseStudentPerformanceRead,
+    TeacherCourseRead,
+    CourseUpdateRequest,
 )
+from app.services.ingestion import DocumentIngestionService
 
 
 router = APIRouter(prefix="/courses", tags=["courses"])
@@ -43,7 +61,160 @@ def create_course(body: CourseCreateRequest, current_user: CurrentUser, db: Data
     return course
 
 
-@router.get("/mine", response_model=list[CourseRead])
+@router.patch("/{course_id}", response_model=CourseRead)
+def update_course(
+    course_id: str,
+    body: CourseUpdateRequest,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+) -> Course:
+    course = _owned_teacher_course(db, course_id, current_user)
+    if "title" in body.model_fields_set:
+        course.title = body.title
+    if "description" in body.model_fields_set:
+        course.description = body.description
+    try:
+        db.commit()
+        db.refresh(course)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Course service is temporarily unavailable") from exc
+    return course
+
+
+@router.post("/{course_id}/archive", response_model=CourseLifecycleRead)
+def archive_course(course_id: str, current_user: CurrentUser, db: DatabaseSession) -> Course:
+    course = _owned_teacher_course(db, course_id, current_user)
+    if course.archived_at is not None:
+        raise HTTPException(status_code=409, detail="Course is already archived")
+    try:
+        result = db.execute(
+            update(Course)
+            .where(
+                Course.id == course.id,
+                Course.teacher_id == current_user.id,
+                Course.archived_at.is_(None),
+            )
+            .values(archived_at=utc_now())
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Course is already archived")
+        db.commit()
+        db.refresh(course)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Course service is temporarily unavailable") from exc
+    return course
+
+
+@router.post("/{course_id}/restore", response_model=CourseLifecycleRead)
+def restore_course(course_id: str, current_user: CurrentUser, db: DatabaseSession) -> Course:
+    course = _owned_teacher_course(db, course_id, current_user)
+    if course.archived_at is None:
+        raise HTTPException(status_code=409, detail="Course is already active")
+    try:
+        result = db.execute(
+            update(Course)
+            .where(
+                Course.id == course.id,
+                Course.teacher_id == current_user.id,
+                Course.archived_at.is_not(None),
+            )
+            .values(archived_at=None)
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Course is already active")
+        db.commit()
+        db.refresh(course)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Course service is temporarily unavailable") from exc
+    return course
+
+
+@router.delete("/{course_id}", status_code=status.HTTP_204_NO_CONTENT)
+def permanently_delete_course(
+    course_id: str,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    ingestion_service: Annotated[DocumentIngestionService, Depends(get_ingestion_service)],
+) -> Response:
+    """Delete only an empty course; refuse to cascade-delete learning history."""
+    _require_role(current_user, "teacher", "Only teachers can delete courses")
+
+    # Take a SQLite write reservation before checking related rows, preventing a
+    # concurrent upload/enrollment from racing the empty-course check.
+    try:
+        db.execute(text("BEGIN IMMEDIATE"))
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="Course service is temporarily unavailable") from exc
+
+    course = db.get(Course, course_id)
+    if course is None:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Course not found")
+    if course.teacher_id != current_user.id:
+        db.rollback()
+        raise HTTPException(status_code=403, detail="You do not own this course")
+
+    related_records = (
+        (Enrollment, Enrollment.course_id == course.id),
+        (Document, Document.course_id == course.id),
+        (Chunk, Chunk.document_id.in_(select(Document.id).where(Document.course_id == course.id))),
+        (Quiz, Quiz.course_id == course.id),
+        (Question, Question.quiz_id.in_(select(Quiz.id).where(Quiz.course_id == course.id))),
+        (QuizAttempt, QuizAttempt.quiz_id.in_(select(Quiz.id).where(Quiz.course_id == course.id))),
+        (
+            AttemptAnswer,
+            AttemptAnswer.attempt_id.in_(
+                select(QuizAttempt.id)
+                .join(Quiz, Quiz.id == QuizAttempt.quiz_id)
+                .where(Quiz.course_id == course.id)
+            ),
+        ),
+        (ChatSession, ChatSession.course_id == course.id),
+        (
+            ChatMessage,
+            ChatMessage.session_id.in_(
+                select(ChatSession.id).where(ChatSession.course_id == course.id)
+            ),
+        ),
+    )
+    try:
+        has_related_records = any(
+            db.scalar(select(model.id).where(predicate).limit(1)) is not None
+            for model, predicate in related_records
+        )
+        vector_count = ingestion_service.vector_store.count_course_chunks(course.id)
+        if has_related_records or vector_count:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="This course has learning history or indexed content and cannot be permanently deleted. Archive it instead.",
+            )
+
+        db.delete(course)
+        db.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Course deletion could not be verified or completed; no course data was intentionally removed.",
+        ) from exc
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/mine", response_model=list[TeacherCourseRead])
 def list_my_courses(current_user: CurrentUser, db: DatabaseSession) -> list[Course]:
     _require_role(current_user, "teacher", "Only teachers can view their courses")
     return list(
@@ -68,6 +239,9 @@ def list_available_courses(current_user: CurrentUser, db: DatabaseSession) -> li
                 Enrollment.removed_at.is_(None),
             ),
         )
+        # The shared catalog also supplies a student's existing course list.
+        # Archived courses remain present only for students with active enrollment.
+        .where(or_(Course.archived_at.is_(None), Enrollment.id.is_not(None)))
         .order_by(Course.created_at.desc(), Course.id)
     ).all()
     return [
@@ -355,6 +529,8 @@ def enroll_in_course(course_id: str, current_user: CurrentUser, db: DatabaseSess
     course = db.get(Course, course_id)
     if course is None:
         raise HTTPException(status_code=404, detail="Course not found")
+    if course.archived_at is not None:
+        raise HTTPException(status_code=409, detail="Archived courses are not accepting new enrollments")
 
     enrollment = db.scalar(
         select(Enrollment).where(
@@ -411,3 +587,13 @@ def enroll_in_course(course_id: str, current_user: CurrentUser, db: DatabaseSess
 def _require_role(user: User, role: str, detail: str) -> None:
     if user.role != role:
         raise HTTPException(status_code=403, detail=detail)
+
+
+def _owned_teacher_course(db: Session, course_id: str, user: User) -> Course:
+    _require_role(user, "teacher", "Only teachers can manage courses")
+    course = db.get(Course, course_id)
+    if course is None:
+        raise HTTPException(status_code=404, detail="Course not found")
+    if course.teacher_id != user.id:
+        raise HTTPException(status_code=403, detail="You do not own this course")
+    return course

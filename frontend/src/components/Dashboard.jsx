@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { enrollInCourse, listAvailableCourses } from '../services/courses.js';
 import StudentCourseWorkspace from './StudentCourseWorkspace.jsx';
 import TeacherDashboard from './TeacherDashboard.jsx';
+import CourseArtwork from './CourseArtwork.jsx';
+import StudentAvatar from './StudentAvatar.jsx';
 
 function courseRequestMessage(error, action) {
   if (error.status === 401) return 'Your session has expired. Please sign in again.';
@@ -15,13 +17,16 @@ function courseRequestMessage(error, action) {
 function CourseCard({ course, enrolled, busy, onEnroll, onOpenChat }) {
   return (
     <article className="course-card">
+      <CourseArtwork course={course} className="course-card-artwork" />
       <div className="course-card-copy">
         <h4>{course.title}</h4>
         <p>{course.description || 'No course description provided.'}</p>
       </div>
       {enrolled ? (
         <div className="course-card-actions">
-          <span className="course-status">Enrolled</span>
+          <button className="course-enrolled-button" type="button" disabled aria-label={`${course.title}: enrolled`}>
+            ✓ Enrolled
+          </button>
           <button className="course-chat-button" type="button" onClick={() => onOpenChat(course)}>
             Open AI Study Assistant
           </button>
@@ -176,9 +181,14 @@ function StudentDashboard({ user, onLogout }) {
 
         <article className="dashboard-card student-account-card">
           <span className="card-label">ACCOUNT</span>
-          <h3>{user.full_name || user.email}</h3>
-          {user.full_name && <p>{user.email}</p>}
-          <p>Your student account is active.</p>
+          <div className="student-account-profile">
+            <StudentAvatar userId={user.id} name={user.full_name} email={user.email} size={52} />
+            <div>
+              <h3>{user.full_name || user.email}</h3>
+              {user.full_name && <p>{user.email}</p>}
+              <p>Your student account is active.</p>
+            </div>
+          </div>
           <span className="account-status"><span /> Active student</span>
         </article>
       </div>

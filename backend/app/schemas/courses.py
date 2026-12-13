@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class CourseCreateRequest(BaseModel):
@@ -28,6 +28,41 @@ class CourseCreateRequest(BaseModel):
         return value or None
 
 
+class CourseUpdateRequest(BaseModel):
+    """Partial course update; omitted fields remain unchanged, null clears description."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=5000)
+
+    @field_validator("title")
+    @classmethod
+    def title_must_contain_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip()
+        if not value:
+            raise ValueError("title must not be empty or whitespace-only")
+        return value
+
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+    @model_validator(mode="after")
+    def validate_patch_fields(self) -> "CourseUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("At least one course field must be provided")
+        if "title" in self.model_fields_set and self.title is None:
+            raise ValueError("title cannot be null")
+        return self
+
+
 class CourseRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -35,6 +70,14 @@ class CourseRead(BaseModel):
     title: str
     description: str | None
     created_at: datetime
+
+
+class CourseLifecycleRead(CourseRead):
+    archived_at: datetime | None
+
+
+class TeacherCourseRead(CourseRead):
+    archived_at: datetime | None
 
 
 class AvailableCourseRead(CourseRead):

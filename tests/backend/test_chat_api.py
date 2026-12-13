@@ -103,6 +103,55 @@ def test_authorized_student_can_chat_and_message_pair_is_persisted(
         assert assistant.citations[0]["original_filename"] == "lesson.pdf"
 
 
+def test_archived_course_chat_remains_available_to_active_students_only(
+    client, db_factory, actors, tokens, chatbot_test_double
+):
+    _service, retrieval, _provider = chatbot_test_double
+    retrieval.passages = [create_ready_source(db_factory, actors)]
+    archive = client.post(
+        f"/api/v1/courses/{actors['course']}/archive",
+        headers={"Authorization": f"Bearer {tokens['teacher']}"},
+    )
+    assert archive.status_code == 200
+
+    created = create_session(client, actors["course"], tokens["enrolled_student"])
+    denied = create_session(client, actors["course"], tokens["student"])
+    assert created.status_code == 201
+    assert denied.status_code == 403
+    session_id = created.json()["id"]
+    sent = client.post(
+        f"/api/v1/chat/courses/{actors['course']}/sessions/{session_id}/messages",
+        headers={"Authorization": f"Bearer {tokens['enrolled_student']}"},
+        json={"question": "What do the course notes say?"},
+    )
+    history = client.get(
+        f"/api/v1/chat/courses/{actors['course']}/sessions/{session_id}/history",
+        headers={"Authorization": f"Bearer {tokens['enrolled_student']}"},
+    )
+    assert sent.status_code == 200
+    assert history.status_code == 200
+    assert len(history.json()["messages"]) == 2
+
+    removed = client.delete(
+        f"/api/v1/courses/{actors['course']}/enrollments/{actors['enrolled_student']}",
+        headers={"Authorization": f"Bearer {tokens['teacher']}"},
+    )
+    assert removed.status_code == 204
+    assert client.post(
+        f"/api/v1/courses/{actors['course']}/restore",
+        headers={"Authorization": f"Bearer {tokens['teacher']}"},
+    ).status_code == 200
+    still_denied = client.get(
+        f"/api/v1/chat/courses/{actors['course']}/sessions/{session_id}/history",
+        headers={"Authorization": f"Bearer {tokens['enrolled_student']}"},
+    )
+    assert still_denied.status_code == 403
+    with db_factory() as db:
+        assert db.get(ChatSession, session_id) is not None
+        message_count = db.query(ChatMessage).filter(ChatMessage.session_id == session_id).count()
+        assert message_count == 2
+
+
 def test_chat_session_listing_is_owner_scoped_and_returns_last_update(
     client, db_factory, actors, tokens
 ):
